@@ -1,0 +1,127 @@
+# Symbolicates an Akış crash: archives the given TrafficApp commit as testflight.yml does (unsigned: the linker's UUID
+# does not depend on signing), checks the binary's UUID against the crash report's, and resolves the crash's offsets
+# into the Akis binary with atos. It also downloads TestFlight's own crash feedback (App Store Connect API) for the app.
+# This repo is public: the log shows only whether the UUID matched; the symbols and crash logs are uploaded only
+# encrypted (AES-256, key in the SHOTS_KEY secret) for one day.
+#   gh workflow run crash-symbols.yml -R ataberkus/akis-ios-build -f ref=<full commit> -f uuid=<binaryUUID> \
+#     -f offsets="<offsetIntoBinaryTextSegment …>"
+#   openssl enc -d -aes-256-cbc -pbkdf2 -in crash.enc -out crash.zip -pass file:<key file>
+name: Crash symbols
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: TrafficApp full commit the crashed build was archived from
+        required: true
+      uuid:
+        description: The Akis binary's UUID in the crash report
+        required: true
+      offsets:
+        description: Space-separated decimal offsets into the Akis binary's text segment
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  symbols:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      XCODEGEN_VERSION: 2.46.0
+      XCODEGEN_SHA256: 4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806
+      AKIS_API_URL: https://154.193.0.62:7443
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ataberkus/TrafficApp
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.TRAFFICAPP_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Install XcodeGen
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen"
+          echo "$RUNNER_TEMP/xcodegen/xcodegen/bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/crash"
+
+      - name: TestFlight crash feedback
+        continue-on-error: true
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q pyjwt cryptography
+          "$RUNNER_TEMP/venv/bin/python" - <<'EOF'
+          import json, os, time, urllib.request, jwt
+          out = os.path.join(os.environ["RUNNER_TEMP"], "crash", "testflight")
+          os.makedirs(out, exist_ok=True)
+          token = jwt.encode({"iss": os.environ["ASC_ISSUER_ID"], "iat": int(time.time()), "exp": int(time.time()) + 1200,
+                              "aud": "appstoreconnect-v1"}, os.environ["ASC_KEY_P8"], algorithm="ES256",
+                             headers={"kid": os.environ["ASC_KEY_ID"], "typ": "JWT"})
+          def get(path):
+              request = urllib.request.Request("https://api.appstoreconnect.apple.com" + path,
+                                               headers={"Authorization": "Bearer " + token})
+              try:
+                  with urllib.request.urlopen(request) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  return {"error": error.code, "body": error.read().decode(errors="replace")}
+          apps = get("/v1/apps?filter[bundleId]=com.akis.navigation")
+          app = apps["data"][0]["id"]
+          crashes = get(f"/v1/apps/{app}/betaFeedbackCrashSubmissions?limit=20&sort=-createdDate")
+          json.dump(crashes, open(os.path.join(out, "submissions.json"), "w"), indent=2)
+          print("TestFlight crash submissions:", len(crashes.get("data", [])))
+          for item in crashes.get("data", []):
+              log = get(f"/v1/betaFeedbackCrashSubmissions/{item['id']}/crashLog")
+              json.dump(log, open(os.path.join(out, item["id"] + ".json"), "w"), indent=2)
+          EOF
+
+      - name: Archive unsigned
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodegen generate --quiet
+          xcodebuild archive -quiet -project Akis.xcodeproj -scheme Akis -configuration Release \
+            -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/Akis.xcarchive" \
+            AKIS_API_URL="$AKIS_API_URL" TOMTOM_API_KEY= CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            > "$RUNNER_TEMP/crash/build.log" 2>&1 || { echo "archive failed (log in the encrypted artifact)"; exit 1; }
+
+      - name: Symbolicate
+        env:
+          UUID: ${{ inputs.uuid }}
+          OFFSETS: ${{ inputs.offsets }}
+        run: |
+          dsym="$RUNNER_TEMP/Akis.xcarchive/dSYMs/Akis.app.dSYM"
+          binary="$RUNNER_TEMP/Akis.xcarchive/Products/Applications/Akis.app/Akis"
+          built="$(dwarfdump --uuid "$binary" | awk '{print $2}' | head -1)"
+          if [ "$built" = "$UUID" ]; then echo "UUID matches"; else echo "UUID differs: offsets are approximate"; fi
+          echo "built $built, crashed $UUID" > "$RUNNER_TEMP/crash/symbols.txt"
+          for offset in $OFFSETS; do
+            address=$(printf '0x%x' $((0x100000000 + offset)))
+            printf '%s\t' "$offset" >> "$RUNNER_TEMP/crash/symbols.txt"
+            xcrun atos -arch arm64 -o "$dsym/Contents/Resources/DWARF/Akis" -l 0x100000000 "$address" >> "$RUNNER_TEMP/crash/symbols.txt"
+          done
+
+      - name: Encrypt the results
+        if: always()
+        env:
+          SHOTS_KEY: ${{ secrets.SHOTS_KEY }}
+        run: |
+          [ -d "$RUNNER_TEMP/crash" ] || exit 0
+          (cd "$RUNNER_TEMP" && zip -qr crash.zip crash)
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/crash.zip" -out "$RUNNER_TEMP/crash.enc" -pass env:SHOTS_KEY
+          rm "$RUNNER_TEMP/crash.zip"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: crash
+          path: ${{ runner.temp }}/crash.enc
+          retention-days: 1
+          if-no-files-found: ignore
