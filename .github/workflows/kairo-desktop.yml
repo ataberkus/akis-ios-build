@@ -88,8 +88,8 @@ jobs:
           set +e
           npx tauri build --ci --target ${{ matrix.target }} > "$RUNNER_TEMP/build.log" 2>&1
           status=$?
-          grep -E "^(error|warning: unused)|^ *--> |error TS|Finished|Built application|Bundling|Failed|failed to" "$RUNNER_TEMP/build.log" \
-            | sed -E "s#$GITHUB_WORKSPACE[/\\\\]##g" | sort -u | head -200
+          grep -E "^(error|warning)|^ *--> |error TS|Finished|Built application|Bundling|Failed|failed to" "$RUNNER_TEMP/build.log" \
+            | grep -v "generated [0-9]* warning" | sed -E "s#$GITHUB_WORKSPACE[/\\\\]##g" | sort -u | head -200
           echo "warnings: $(grep -c '^warning' "$RUNNER_TEMP/build.log")"
           exit $status
 
