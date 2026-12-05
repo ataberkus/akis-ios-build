@@ -58,9 +58,11 @@ jobs:
         # Only diagnostics reach the public log (no source lines, no full compiler invocations).
         run: |
           set +e
+          # -continue-building-after-errors: every failing file is reported in one run, not the first batch only.
           xcodebuild build -project ios/Kairo.xcodeproj -scheme Kairo -configuration Debug \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
-            -derivedDataPath "$RUNNER_TEMP/sim" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/sim.log" 2>&1
+            -derivedDataPath "$RUNNER_TEMP/sim" CODE_SIGNING_ALLOWED=NO \
+            OTHER_SWIFT_FLAGS='$(inherited) -continue-building-after-errors' > "$RUNNER_TEMP/sim.log" 2>&1
           status=$?
           grep -E "^/.*: (error|fatal error): |error: |BUILD (SUCCEEDED|FAILED)" "$RUNNER_TEMP/sim.log" \
             | sed -E "s#^$GITHUB_WORKSPACE/##" | sort -u | head -300
