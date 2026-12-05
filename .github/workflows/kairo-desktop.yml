@@ -105,10 +105,11 @@ jobs:
             -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.sig' \) -exec cp {} "$out/" \;
           (cd "$out" && ls -l | awk 'NR>1 { print $5, $9 }')
           test -n "$(ls "$out")"
-          # COPYFILE_DISABLE: macOS tar adds no ._ metadata files.
-          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/kairo-desktop-${{ matrix.name }}.tar" -C "$RUNNER_TEMP" "bundle-${{ matrix.name }}"
-          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/kairo-desktop-${{ matrix.name }}.tar" \
-            -out "$RUNNER_TEMP/kairo-desktop-${{ matrix.name }}.enc" -pass env:KAIRO_DESKTOP_KEY
+          # Relative paths: Git for Windows' tar reads "D:" as a remote host. COPYFILE_DISABLE: no ._ files on macOS.
+          cd "$RUNNER_TEMP"
+          COPYFILE_DISABLE=1 tar -cf "kairo-desktop-${{ matrix.name }}.tar" "bundle-${{ matrix.name }}"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "kairo-desktop-${{ matrix.name }}.tar" \
+            -out "kairo-desktop-${{ matrix.name }}.enc" -pass env:KAIRO_DESKTOP_KEY
           rm -rf "$RUNNER_TEMP/kairo-desktop-${{ matrix.name }}.tar" "$out"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
