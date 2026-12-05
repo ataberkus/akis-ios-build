@@ -1,0 +1,162 @@
+# Builds Kairo for iOS from the private ataberkus/Kairo (read-only deploy key KAIRO_DEPLOY_KEY) on a free public-repo
+# macOS runner and, with testflight=true, uploads it to TestFlight, signed with this repository's Apple secrets (the team,
+# distribution certificate and App Store Connect API key Akış's testflight.yml uses). ios/scripts/testflight.mjs in Kairo
+# registers the App IDs, keeps the profiles and picks the build number. Logs are public: steps print no source and no
+# team names; compiler output is reduced to its error lines.
+#   gh workflow run kairo-ios.yml -R ataberkus/akis-ios-build -f ref=<branch or full commit of Kairo> [-f testflight=true]
+name: Kairo iOS
+run-name: Kairo iOS ${{ inputs.ref }}${{ inputs.testflight && ' (TestFlight)' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Kairo branch, tag or full commit to build
+        required: true
+        default: main
+      testflight:
+        description: Archive and upload to TestFlight
+        type: boolean
+        default: false
+
+concurrency:
+  # One at a time: the build number is read from App Store Connect before the upload.
+  group: kairo-ios
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ataberkus/Kairo
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.KAIRO_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Source
+        run: |
+          git log -1 --format='%h %s'
+          xcodebuild -version
+          node --version
+
+      - name: Install web dependencies
+        # The app's "Build web runtime" phase bundles the chart runtime with `npm run build:ios`.
+        run: npm ci --no-audit --no-fund --loglevel=error
+
+      - name: Simulator build
+        # Only diagnostics reach the public log (no source lines, no full compiler invocations).
+        run: |
+          set +e
+          xcodebuild build -project ios/Kairo.xcodeproj -scheme Kairo -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/sim" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/sim.log" 2>&1
+          status=$?
+          grep -E "^/.*: (error|fatal error): |error: |BUILD (SUCCEEDED|FAILED)" "$RUNNER_TEMP/sim.log" \
+            | sed -E "s#^$GITHUB_WORKSPACE/##" | sort -u | head -300
+          echo "warnings: $(grep -c ': warning: ' "$RUNNER_TEMP/sim.log")"
+          exit $status
+
+      - name: Signing
+        if: inputs.testflight
+        env:
+          IOS_DIST_CERT_P12: ${{ secrets.IOS_DIST_CERT_P12 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          p12="$RUNNER_TEMP/dist.p12"
+          key="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          trap 'rm -f "$p12"' EXIT
+          printf '%s' "$IOS_DIST_CERT_P12" | base64 --decode > "$p12"
+          security import "$p12" -k "$keychain" -P "$IOS_DIST_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security > /dev/null
+          serial=$(openssl pkcs12 -in "$p12" -nokeys -clcerts -passin env:IOS_DIST_CERT_PASSWORD | openssl x509 -noout -serial)
+          rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          install -m 600 /dev/null "$key"
+          printf '%s\n' "$ASC_KEY_P8" > "$key"
+          echo "ASC_KEY_PATH=$key" >> "$GITHUB_ENV"
+          # App IDs, profiles and build number (Kairo ios/scripts/testflight.mjs).
+          CERT_SERIAL="$serial" PROFILE_DIR="$RUNNER_TEMP/profiles" node ios/scripts/testflight.mjs > "$RUNNER_TEMP/asc.env"
+          cat "$RUNNER_TEMP/asc.env"
+          cat "$RUNNER_TEMP/asc.env" >> "$GITHUB_ENV"
+          for profile in "$RUNNER_TEMP"/profiles/*.mobileprovision; do
+            uuid=$(security cms -D -i "$profile" | plutil -extract UUID raw -)
+            for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+              mkdir -p "$dir"
+              cp "$profile" "$dir/$uuid.mobileprovision"
+            done
+          done
+
+      - name: Archive
+        if: inputs.testflight
+        run: |
+          if [ "$KAIRO_APP_GROUP" != YES ]; then
+            # The profiles don't carry the App Group yet: sign without it (the app falls back to its own container).
+            for f in ios/Kairo/Kairo.entitlements ios/KairoWidgets/KairoWidgets.entitlements; do
+              plutil -remove com.apple.security.application-groups "$f"
+            done
+          fi
+          set +e
+          xcodebuild archive -project ios/Kairo.xcodeproj -scheme Kairo -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Kairo.xcarchive" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Distribution" KAIRO_APP_PROFILE="$APP_PROFILE_NAME" \
+            KAIRO_WIDGETS_PROFILE="$WIDGETS_PROFILE_NAME" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" > "$RUNNER_TEMP/archive.log" 2>&1
+          status=$?
+          grep -E "error: |ARCHIVE (SUCCEEDED|FAILED)" "$RUNNER_TEMP/archive.log" \
+            | sed -E "s#^$GITHUB_WORKSPACE/##" | sort -u | head -100
+          [ $status = 0 ] && echo "Archived Kairo $VERSION ($BUILD_NUMBER)"
+          exit $status
+
+      - name: Upload to TestFlight
+        if: inputs.testflight
+        run: |
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.ataberkus.kairo</key><string>$APP_PROFILE_NAME</string>
+              <key>com.ataberkus.kairo.widgets</key><string>$WIDGETS_PROFILE_NAME</string>
+            </dict>
+            <key>testFlightInternalTestingOnly</key><true/>
+            <key>uploadSymbols</key><true/>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Kairo.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" \
+            -authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" 2>&1 \
+            | grep -vE "^\s*$" | tail -30
+          test "${PIPESTATUS[0]}" = 0
+          echo "Kairo iOS $VERSION ($BUILD_NUMBER) uploaded: it appears in App Store Connect → TestFlight once processed." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/dist.p12
+          [ -z "$KEYCHAIN" ] || security delete-keychain "$KEYCHAIN" || true
