@@ -1,0 +1,119 @@
+# Builds Kairo for Desktop (Windows, macOS Apple silicon and Intel, Linux) from the private ataberkus/Kairo (read-only
+# deploy key KAIRO_DEPLOY_KEY) on free public-repo runners. The update artifacts are signed with the updater key
+# (TAURI_SIGNING_PRIVATE_KEY). This repo is public: logs show only error lines and the bundle names, and the bundles
+# are uploaded only encrypted (AES-256, key in the KAIRO_DESKTOP_KEY secret) for three days.
+#   gh workflow run kairo-desktop.yml -R ataberkus/akis-ios-build -f ref=<full commit of Kairo>
+#   (in Kairo: npm run desktop:ci, which dispatches, waits, downloads and decrypts into desktop-builds/<version>/)
+#   openssl enc -d -aes-256-cbc -pbkdf2 -in <name>.enc -out <name>.tar -pass file:<key file>
+name: Kairo Desktop
+run-name: Kairo Desktop ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Kairo branch, tag or full commit to build
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kairo-desktop-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: darwin-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: darwin-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ataberkus/Kairo
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.KAIRO_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Source
+        run: |
+          git log -1 --format='%h'
+          node --version
+
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
+            libssl-dev patchelf file > /dev/null
+
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update > /dev/null
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+          rustc --version
+
+      - name: Install web dependencies
+        run: npm ci --no-audit --no-fund --loglevel=error
+
+      - name: Build
+        # Only diagnostics reach the public log (no source lines, no full compiler invocations).
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          set +e
+          npx tauri build --ci --target ${{ matrix.target }} > "$RUNNER_TEMP/build.log" 2>&1
+          status=$?
+          grep -E "^(error|warning: unused)|^ *--> |error TS|Finished|Built application|Bundling|Failed|failed to" "$RUNNER_TEMP/build.log" \
+            | sed -E "s#$GITHUB_WORKSPACE[/\\\\]##g" | sort -u | head -200
+          echo "warnings: $(grep -c '^warning' "$RUNNER_TEMP/build.log")"
+          exit $status
+
+      - name: Collect and encrypt
+        env:
+          KAIRO_DESKTOP_KEY: ${{ secrets.KAIRO_DESKTOP_KEY }}
+        run: |
+          src="src-tauri/target/${{ matrix.target }}/release/bundle"
+          out="$RUNNER_TEMP/bundle-${{ matrix.name }}"
+          mkdir -p "$out"
+          # Installers, update archives and their signatures (the bare .app folder is inside the .app.tar.gz).
+          find "$src" -maxdepth 2 -type f \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.app.tar.gz' \
+            -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.sig' \) -exec cp {} "$out/" \;
+          (cd "$out" && ls -l | awk 'NR>1 { print $5, $9 }')
+          test -n "$(ls "$out")"
+          # COPYFILE_DISABLE: macOS tar adds no ._ metadata files.
+          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/kairo-desktop-${{ matrix.name }}.tar" -C "$RUNNER_TEMP" "bundle-${{ matrix.name }}"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in "$RUNNER_TEMP/kairo-desktop-${{ matrix.name }}.tar" \
+            -out "$RUNNER_TEMP/kairo-desktop-${{ matrix.name }}.enc" -pass env:KAIRO_DESKTOP_KEY
+          rm -rf "$RUNNER_TEMP/kairo-desktop-${{ matrix.name }}.tar" "$out"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kairo-desktop-${{ matrix.name }}
+          path: ${{ runner.temp }}/kairo-desktop-${{ matrix.name }}.enc
+          retention-days: 3
+          if-no-files-found: error
