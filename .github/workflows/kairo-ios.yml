@@ -69,6 +69,8 @@ jobs:
           echo "warnings: $(grep -c ': warning: ' "$RUNNER_TEMP/sim.log")"
           # Which build commands failed (step names only, e.g. a script phase or a compiler crash without an error line).
           sed -n '/The following build commands failed:/,/^$/p' "$RUNNER_TEMP/sim.log" | sed -E "s#$GITHUB_WORKSPACE/##g" | cut -c1-200 | head -20
+          # A compiler crash prints no error line: name the declaration it was working on.
+          grep -E "^(Stack dump:|[0-9]+\.\s+While |.*(Segmentation fault|signal [0-9]+|Abort trap))" "$RUNNER_TEMP/sim.log" | sed -E "s#$GITHUB_WORKSPACE/##g" | cut -c1-240 | head -30
           exit $status
 
       - name: Signing
