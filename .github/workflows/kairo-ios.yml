@@ -67,6 +67,8 @@ jobs:
           grep -E "^/.*: (error|fatal error): |error: |BUILD (SUCCEEDED|FAILED)" "$RUNNER_TEMP/sim.log" \
             | sed -E "s#^$GITHUB_WORKSPACE/##" | sort -u | head -300
           echo "warnings: $(grep -c ': warning: ' "$RUNNER_TEMP/sim.log")"
+          # Which build commands failed (step names only, e.g. a script phase or a compiler crash without an error line).
+          sed -n '/The following build commands failed:/,/^$/p' "$RUNNER_TEMP/sim.log" | sed -E "s#$GITHUB_WORKSPACE/##g" | cut -c1-200 | head -20
           exit $status
 
       - name: Signing
