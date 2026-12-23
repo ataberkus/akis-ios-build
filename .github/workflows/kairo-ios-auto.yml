@@ -1,0 +1,130 @@
+# Stands in for a push trigger in the private ataberkus/Kairo (its own Actions don't run): every 10 minutes, compares
+# Kairo's main with the commit of the last successful TestFlight upload and starts kairo-ios.yml with testflight=true
+# when the iOS app itself changed. That is ios/ (without its docs and scripts) or the chart runtime bundled into the app:
+# the runtime is built at both commits and the files compared, so a change only the server, the desktop app, the website
+# or the benches use uploads nothing.
+# - While an upload is queued or running nothing is started: pushes made meanwhile go out together in the next one.
+# - A commit that already has an upload run, failed or not, is not started again: re-run it, or push a fix.
+# - A push to a claude/** branch that touches this file only reports what it would do.
+# To pause it: Actions → Kairo iOS auto → ⋯ → Disable workflow. GitHub also stops schedules in a public repository after
+# 60 days without a commit to it, and mails a warning first.
+# Logs are public: no source, no build output.
+name: Kairo iOS auto
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+  push:
+    branches: ["claude/**"]
+    paths: [".github/workflows/kairo-ios-auto.yml"]
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: kairo-ios-auto-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Kairo main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ataberkus/Kairo
+          ref: main
+          ssh-key: ${{ secrets.KAIRO_DEPLOY_KEY }}
+          persist-credentials: false
+          path: new
+
+      - name: Last upload
+        id: last
+        run: |
+          head=$(git -C new rev-parse HEAD)
+          # One line per TestFlight run of a full commit, newest first: commit, status, conclusion.
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/kairo-ios.yml/runs?per_page=100" --jq '.workflow_runs[]
+            | select(.display_title | endswith(" (TestFlight)"))
+            | [(.display_title | ltrimstr("Kairo iOS ") | rtrimstr(" (TestFlight)")), .status, (.conclusion // "none")] | join(" ")')
+          last=$(awk '$3 == "success" && $1 ~ /^[0-9a-f]+$/ && length($1) == 40 { print $1; exit }' <<< "$runs")
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          echo "last=$last" >> "$GITHUB_OUTPUT"
+          echo "main ${head:0:8}, last upload ${last:0:8}"
+          next=compare
+          if grep -q "^$head " <<< "$runs"; then
+            echo "This commit already has an upload run."
+            next=stop
+          elif awk 'NF && $2 != "completed" { found = 1 } END { exit !found }' <<< "$runs"; then
+            echo "An upload is queued or running: checked again after it."
+            next=stop
+          elif [ -z "$last" ]; then
+            next=upload
+          fi
+          # The dry run on a branch always goes through the comparison.
+          [ "$GITHUB_EVENT_NAME" = push ] && [ -n "$last" ] && next=compare
+          echo "next=$next" >> "$GITHUB_OUTPUT"
+
+      # Remembers a pair of commits found to give the same app, so it is not built again every 10 minutes.
+      - name: Known to be the same
+        id: same
+        if: steps.last.outputs.next == 'compare'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: same
+          key: kairo-ios-same-${{ steps.last.outputs.last }}-${{ steps.last.outputs.head }}
+
+      - name: Kairo at the last upload
+        if: steps.last.outputs.next == 'compare' && steps.same.outputs.cache-hit != 'true'
+        # A commit that is gone (rewritten history) counts as changed.
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ataberkus/Kairo
+          ref: ${{ steps.last.outputs.last }}
+          ssh-key: ${{ secrets.KAIRO_DEPLOY_KEY }}
+          persist-credentials: false
+          path: old
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.last.outputs.next == 'compare' && steps.same.outputs.cache-hit != 'true'
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Compare the app
+        id: compare
+        if: steps.last.outputs.next == 'compare' && steps.same.outputs.cache-hit != 'true'
+        run: |
+          changed() { echo "$1"; echo "changed=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          [ -f old/package.json ] || changed "The last upload's commit is gone."
+          diff -rq -x '*.md' -x scripts old/ios new/ios > /dev/null || changed "ios/ changed."
+          runtime() {
+            (cd "$1" && npm ci --no-audit --no-fund && npm run build:ios -- --outDir "$RUNNER_TEMP/runtime-$1" --emptyOutDir) > "$RUNNER_TEMP/$1.log" 2>&1
+          }
+          runtime old & a=$!
+          runtime new & b=$!
+          ok=yes
+          wait $a || ok=no
+          wait $b || ok=no
+          # A runtime that does not build is left to the upload run, which fails once and says why.
+          [ $ok = yes ] || changed "The chart runtime did not build here."
+          diff -rq "$RUNNER_TEMP/runtime-old" "$RUNNER_TEMP/runtime-new" > /dev/null || changed "The chart runtime changed."
+          echo "The iOS app is the same: nothing to upload."
+          mkdir -p same && touch same/yes
+
+      - name: Upload to TestFlight
+        if: steps.last.outputs.next == 'upload' || steps.compare.outputs.changed == 'true'
+        env:
+          HEAD_SHA: ${{ steps.last.outputs.head }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "Dry run: would upload ${HEAD_SHA:0:8}."
+            exit 0
+          fi
+          gh workflow run kairo-ios.yml -R "$GITHUB_REPOSITORY" --ref main -f ref="$HEAD_SHA" -f testflight=true
+          echo "Kairo iOS ${HEAD_SHA:0:8}: TestFlight upload started." >> "$GITHUB_STEP_SUMMARY"
