@@ -5,26 +5,93 @@
 #   gh workflow run kairo-desktop.yml -R ataberkus/akis-ios-build -f ref=<full commit of Kairo>
 #   (in Kairo: npm run desktop:ci, which dispatches, waits, downloads and decrypts into desktop-builds/<version>/)
 #   openssl enc -d -aes-256-cbc -pbkdf2 -in <name>.enc -out <name>.tar -pass file:<key file>
+#
+# Releases: every six hours the newest main of Kairo is checked (its scripts/desktop-plan.mjs). When the version was
+# raised, or the app changed and the last release is a day old, all platforms are built and left, still encrypted, as
+# the GitHub release kairo-desktop-v<version>; the Kairo server picks it up from there (its scripts/desktop-pull.mjs).
+# To release right away: run the workflow with "release" on.
 name: Kairo Desktop
-run-name: Kairo Desktop ${{ inputs.ref }}
+run-name: Kairo Desktop ${{ inputs.ref || 'scheduled release' }}
 
 on:
+  schedule:
+    - cron: '23 */6 * * *'
   workflow_dispatch:
     inputs:
       ref:
         description: Kairo branch, tag or full commit to build
         required: true
         default: main
+      release:
+        description: Release it to the installed apps (otherwise the build is only kept for three days)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: kairo-desktop-${{ inputs.ref }}
-  cancel-in-progress: true
+  group: kairo-desktop-${{ (inputs.release || github.event_name == 'schedule') && 'release' || inputs.ref }}
+  # A release under way is finished, not replaced by the next check.
+  cancel-in-progress: ${{ !(inputs.release || github.event_name == 'schedule') }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      release: ${{ steps.plan.outputs.release }}
+      ref: ${{ steps.plan.outputs.ref }}
+      version: ${{ steps.plan.outputs.version }}
+    env:
+      RELEASE: ${{ inputs.release || github.event_name == 'schedule' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.RELEASE == 'true'
+        with:
+          repository: ataberkus/Kairo
+          ref: ${{ inputs.ref || 'main' }}
+          ssh-key: ${{ secrets.KAIRO_DEPLOY_KEY }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Plan
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+          FORCE: ${{ inputs.release && '--force' || '' }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE" != true ]; then
+            { echo build=true; echo release=false; echo "ref=$REF"; echo version=; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          last=()
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name | select(test("^kairo-desktop-v[0-9.]+$"))' | sort -V | tail -1)
+          if [ -n "$tag" ]; then
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -p manifest.json -D "$RUNNER_TEMP/last"
+            last=(--last "$RUNNER_TEMP/last/manifest.json")
+          fi
+          # A version published by hand counts too.
+          live=$(curl -fsS --retry 3 -m 20 https://kairocharts.com/desktop/release | jq -r .version)
+          node scripts/desktop-plan.mjs "${last[@]}" --live "$live" $FORCE > "$RUNNER_TEMP/plan.json"
+          jq -r '"\(.version): build \(.build), \(.reason)"' "$RUNNER_TEMP/plan.json"
+          { jq -r '"build=\(.build)", "ref=\(.commit)", "version=\(.version)"' "$RUNNER_TEMP/plan.json"; echo release=true; } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.plan.outputs.release == 'true' && steps.plan.outputs.build == 'true'
+        with:
+          name: release-plan
+          path: ${{ runner.temp }}/plan.json
+          retention-days: 3
+
   build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -53,7 +120,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ataberkus/Kairo
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.plan.outputs.ref }}
           ssh-key: ${{ secrets.KAIRO_DEPLOY_KEY }}
           persist-credentials: false
 
@@ -84,9 +151,17 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+          # Not VERSION: the AppImage tools would read it.
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set +e
-          npx tauri build --ci --target ${{ matrix.target }} > "$RUNNER_TEMP/build.log" 2>&1
+          version=()
+          if [ -n "$RELEASE_VERSION" ]; then
+            # A file, not inline JSON: npx.cmd on Windows drops the quotes.
+            printf '{"version":"%s"}' "$RELEASE_VERSION" > src-tauri/release-version.json
+            version=(--config src-tauri/release-version.json)
+          fi
+          npx tauri build --ci --target ${{ matrix.target }} "${version[@]}" > "$RUNNER_TEMP/build.log" 2>&1
           status=$?
           grep -E "^(error|warning)|^ *--> |error TS|Finished|Built application|Bundling|Failed|failed to" "$RUNNER_TEMP/build.log" \
             | grep -v "generated [0-9]* warning" | sed -E "s#$GITHUB_WORKSPACE[/\\\\]##g" | sort -u | head -200
@@ -118,3 +193,39 @@ jobs:
           path: ${{ runner.temp }}/kairo-desktop-${{ matrix.name }}.enc
           retention-days: 3
           if-no-files-found: error
+
+  # Only when every platform was built: installed apps never see half a release.
+  release:
+    needs: [plan, build]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: Release
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" && cd "$RUNNER_TEMP/release"
+          gh run download "$GITHUB_RUN_ID" -D artifacts
+          mv artifacts/*/* .
+          test "$(ls kairo-desktop-*.enc | wc -l)" = 4
+          sha256sum kairo-desktop-*.enc | jq -Rn --slurpfile plan plan.json \
+            '$plan[0] | {version, commit, notes, created: (now | todate),
+              files: ([inputs | capture("^(?<value>[0-9a-f]{64})  (?<key>.+)$")] | from_entries)}' > manifest.json
+          jq -c '{version, created, files: (.files | keys)}' manifest.json
+          # A draft until every file is up: the server only reads finished releases.
+          gh release create "kairo-desktop-v$VERSION" kairo-desktop-*.enc manifest.json --draft --latest=false \
+            --title "Kairo Desktop $VERSION" --notes "Encrypted build artifacts of Kairo for Desktop. Installers: https://kairocharts.com"
+          gh release edit "kairo-desktop-v$VERSION" --draft=false --latest=false
+
+      - name: Keep the newest three releases
+        run: |
+          gh api "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name | select(test("^kairo-desktop-v[0-9.]+$"))' | sort -rV | tail -n +4 \
+            | while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done
